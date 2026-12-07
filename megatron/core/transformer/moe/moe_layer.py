@@ -175,6 +175,7 @@ class BaseMoELayer(MegatronModule, ABC):
         self.config = config
         self.layer_number = layer_number
         self.is_mtp_layer = is_mtp_layer
+        self.pg_collection = pg_collection
         self.ep_group = pg_collection.ep
         # use pg_collection.expt_tp_group as tensor parallel group in this module.
         self.attn_tp_group = pg_collection.tp
@@ -198,6 +199,7 @@ class BaseMoELayer(MegatronModule, ABC):
         self.shared_experts = None
         self.token_dispatcher: Optional[MoETokenDispatcher] = None
         self.layer_number = layer_number
+        self._moe_monitor_collector = None
 
     @abstractmethod
     def forward(self, hidden_states):
@@ -644,7 +646,34 @@ class MoELayer(BaseMoELayer):
                 if "route" in self.fwd_execution_map:
                     shared_expert_output = self.shared_experts_compute(hidden_states)
                     probs, routing_map = self.route(hidden_states, padding_mask)
-                    hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
+                    monitor_collector = self._moe_monitor_collector
+                    if monitor_collector is not None and monitor_collector.should_capture(self):
+                        dispatcher = self.token_dispatcher
+                        if isinstance(dispatcher, MoEAlltoAllTokenDispatcher):
+                            dispatcher._monitor_capture_enabled = True
+                            try:
+                                hidden_states, probs = self.preprocess(
+                                    hidden_states, probs, routing_map
+                                )
+                                global_tokens_per_expert = (
+                                    dispatcher._monitor_global_tokens_per_expert
+                                )
+                                if global_tokens_per_expert is not None:
+                                    monitor_collector.record_microbatch(
+                                        moe_layer=self,
+                                        global_tokens_per_expert=global_tokens_per_expert,
+                                        routing_map=routing_map,
+                                        padding_mask=padding_mask,
+                                    )
+                            finally:
+                                dispatcher._monitor_capture_enabled = False
+                                dispatcher._monitor_global_tokens_per_expert = None
+                        else:
+                            hidden_states, probs = self.preprocess(
+                                hidden_states, probs, routing_map
+                            )
+                    else:
+                        hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
 
                     if intermediate_tensors is not None:
                         return hidden_states, probs, shared_expert_output

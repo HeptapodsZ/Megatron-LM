@@ -548,6 +548,27 @@ def is_checkpointing():
     return IS_CHECKPOINTING
 
 
+# Re-entrant depth counter that is > 0 only during activation recomputation
+# (backward pass re-execution), NOT during the original forward pass.
+_RECOMPUTATION_DEPTH = 0
+
+
+def is_recomputing() -> bool:
+    """Return True when executing inside an activation recomputation backward pass."""
+    return _RECOMPUTATION_DEPTH > 0
+
+
+@contextlib.contextmanager
+def recomputation_context():
+    """Context manager marking execution as activation recomputation."""
+    global _RECOMPUTATION_DEPTH
+    _RECOMPUTATION_DEPTH += 1
+    try:
+        yield
+    finally:
+        _RECOMPUTATION_DEPTH -= 1
+
+
 _R = TypeVar('_R')
 _Ts = TypeVarTuple('_Ts')
 
@@ -617,7 +638,7 @@ class CheckpointFunction(torch.autograd.Function):
 
             # Compute the forward pass.
             detached_inputs = detach_variable(inputs)
-            with torch.enable_grad():
+            with torch.enable_grad(), recomputation_context():
                 outputs = ctx.run_function(*detached_inputs)
 
         if isinstance(outputs, torch.Tensor):
@@ -778,7 +799,7 @@ class CheckpointWithoutOutput(object):
                 return t
 
             inputs = tuple(detach(t) for t in inputs)
-            with torch.enable_grad(), fp8_ctx, recompute_ctx:
+            with torch.enable_grad(), fp8_ctx, recompute_ctx, recomputation_context():
                 outputs = self.run_function(*inputs)
 
         self.run_function = None

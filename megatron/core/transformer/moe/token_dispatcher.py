@@ -464,6 +464,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         ]
 
         self.shared_experts = None
+        self._monitor_capture_enabled = False
+        self._monitor_global_tokens_per_expert: Optional[torch.Tensor] = None
 
     def set_shared_experts(self, shared_experts):
         """Set shared expert to the dispatcher."""
@@ -548,6 +550,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
                 .reshape(self.ep_size, self.tp_size, self.num_experts)
                 .transpose(0, 1)
             )
+            if self._monitor_capture_enabled:
+                self._monitor_global_tokens_per_expert = num_global_tokens_per_expert[0].detach()
             # [tp_size, ep_size, num_experts] -> [tp_size, ep_size, num_local_experts]
             num_global_tokens_per_local_expert = num_global_tokens_per_expert[
                 :, :, self.local_expert_indices[0] : self.local_expert_indices[-1] + 1
@@ -573,6 +577,10 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
                 self.num_experts
             )
             num_tokens_per_local_expert = num_local_tokens_per_expert
+            if self._monitor_capture_enabled:
+                self._monitor_global_tokens_per_expert = (
+                    num_local_tokens_per_expert.unsqueeze(0).detach()
+                )
 
             # A synchronization is needed before the returns
             # to get the `num_tokens_per_local_expert` CPU value.

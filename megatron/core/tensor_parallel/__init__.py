@@ -38,7 +38,9 @@ from .random import (
     get_data_parallel_rng_tracker_name,
     get_expert_parallel_rng_tracker_name,
     is_graph_safe_cuda_rng_tracker,
+    is_recomputing,
     model_parallel_cuda_manual_seed,
+    recomputation_context,
 )
 from .utils import (
     gather_split_1d_tensor,
@@ -75,6 +77,8 @@ __all__ = [
     "model_parallel_cuda_manual_seed",
     "get_expert_parallel_rng_tracker_name",
     "is_graph_safe_cuda_rng_tracker",
+    "is_recomputing",
+    "recomputation_context",
     "CheckpointWithoutOutput",
     # utils.py
     "split_tensor_along_last_dim",

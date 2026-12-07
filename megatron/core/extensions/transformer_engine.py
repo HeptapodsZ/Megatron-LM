@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import enum
+import functools
 import inspect
 import io
 import os
@@ -44,6 +45,7 @@ from megatron.core.tensor_parallel.random import (
     get_cuda_rng_tracker,
     get_data_parallel_rng_tracker_name,
     get_expert_parallel_rng_tracker_name,
+    recomputation_context,
 )
 from megatron.core.tensor_parallel.utils import divide
 from megatron.core.transformer.enums import AttnMaskType
@@ -3082,9 +3084,20 @@ def te_checkpoint(
 
     from transformer_engine.pytorch.distributed import checkpoint
 
+    has_run_original_forward = False
+
+    @functools.wraps(forward_func)
+    def _wrapped_forward(*f_args, **f_kwargs):
+        nonlocal has_run_original_forward
+        if not has_run_original_forward:
+            has_run_original_forward = True
+            return forward_func(*f_args, **f_kwargs)
+        with recomputation_context():
+            return forward_func(*f_args, **f_kwargs)
+
     if is_te_min_version("1.5.0"):
         return checkpoint(
-            forward_func,
+            _wrapped_forward,
             *args,
             distribute_saved_activations=distribute_saved_activations,
             get_rng_state_tracker=get_rng_state_tracker,
@@ -3093,7 +3106,7 @@ def te_checkpoint(
         )
     else:
         return checkpoint(
-            forward_func, distribute_saved_activations, get_rng_state_tracker, tp_group, *args
+            _wrapped_forward, distribute_saved_activations, get_rng_state_tracker, tp_group, *args
         )
 
 
