@@ -25,6 +25,7 @@ from megatron.core.transformer.enums import (
     CudaGraphScope,
     InferenceCudaGraphScope,
 )
+from megatron.core.transformer.moe.monitor.config import MoEMonitorConfig
 from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
 
 from .._rank_utils import log_single_rank
@@ -877,6 +878,10 @@ class TransformerConfig(ModelParallelConfig):
     """moe_expert_rank_capacity_factor (float): The capacity factor for each expert rank. Tokens 
     exceeding this budget will be dropped. None means no token will be dropped. 
     The default is None."""
+
+    moe_monitor: Optional[MoEMonitorConfig] = None
+    """Configuration for v1 MoE layer performance monitoring (routing load and All-to-All dispatch
+    traffic counts). None or disabled incurs zero runtime overhead."""
 
     ##################
     # Context Parallel
@@ -2564,6 +2569,13 @@ class TransformerConfig(ModelParallelConfig):
             assert (
                 self.attention_backend == AttnBackend.flash
             ), "Batch invariant mode only supports FlashAttention"
+
+        if self.moe_monitor is not None and self.moe_monitor.enabled:
+            from megatron.core.transformer.moe.monitor.validation import (
+                validate_v1_config_guardrails,
+            )
+
+            validate_v1_config_guardrails(self, self.moe_monitor, check_output_dir=False)
 
 
 @dataclass
