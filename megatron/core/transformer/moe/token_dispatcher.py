@@ -464,6 +464,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
         ]
 
         self.shared_experts = None
+        self._moe_monitor_hook = None
+        self._moe_monitor_pending = None
 
     def set_shared_experts(self, shared_experts):
         """Set shared expert to the dispatcher."""
@@ -515,6 +517,8 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
 
         # [num_experts], number of tokens assigned to each expert from the current rank's input.
         num_local_tokens_per_expert = routing_map.sum(dim=0).long()
+        monitor_hook = self._moe_monitor_hook
+        monitor_ctx = monitor_hook.active_context if monitor_hook is not None else None
 
         if (
             self.config.moe_expert_capacity_factor is not None
@@ -541,13 +545,27 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
             # num_global_tokens_per_expert represents the number of tokens sent to each
             # expert by all ranks.
             # [tp_size, ep_size, num_experts]
-            num_global_tokens_per_expert = (
-                gather_from_sequence_parallel_region(
-                    num_local_tokens_per_expert, group=self.tp_ep_group
+            if monitor_ctx is not None:
+                packed_local = monitor_hook.build_gather_payload(
+                    num_local_tokens_per_expert, monitor_ctx
                 )
-                .reshape(self.ep_size, self.tp_size, self.num_experts)
-                .transpose(0, 1)
-            )
+                packed_global = (
+                    gather_from_sequence_parallel_region(packed_local, group=self.tp_ep_group)
+                    .reshape(self.ep_size, self.tp_size, -1)
+                    .transpose(0, 1)
+                )
+                num_global_tokens_per_expert = packed_global[:, :, : self.num_experts].contiguous()
+                self._moe_monitor_pending = monitor_hook.stage_from_global_gather(
+                    packed_global, monitor_ctx
+                )
+            else:
+                num_global_tokens_per_expert = (
+                    gather_from_sequence_parallel_region(
+                        num_local_tokens_per_expert, group=self.tp_ep_group
+                    )
+                    .reshape(self.ep_size, self.tp_size, self.num_experts)
+                    .transpose(0, 1)
+                )
             # [tp_size, ep_size, num_experts] -> [tp_size, ep_size, num_local_experts]
             num_global_tokens_per_local_expert = num_global_tokens_per_expert[
                 :, :, self.local_expert_indices[0] : self.local_expert_indices[-1] + 1
@@ -573,6 +591,10 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
                 self.num_experts
             )
             num_tokens_per_local_expert = num_local_tokens_per_expert
+            if monitor_ctx is not None:
+                self._moe_monitor_pending = monitor_hook.stage_from_local_only(
+                    num_local_tokens_per_expert, monitor_ctx
+                )
 
             # A synchronization is needed before the returns
             # to get the `num_tokens_per_local_expert` CPU value.
@@ -923,11 +945,18 @@ class MoEAlltoAllTokenDispatcher(MoETokenDispatcher):
                         self.num_global_tokens_per_local_expert = maybe_move_tensor_to_cpu(
                             self.num_global_tokens_per_local_expert, record_stream=on_side_stream
                         )
+                    if self._moe_monitor_pending is not None:
+                        self._moe_monitor_pending.transfer_to_cpu(record_stream=on_side_stream)
                 self.d2h_event = self.cuda_dtoh_stream.record_event()
 
             if point == self.cuda_sync_point:
                 # Synchronize with the DtoH stream at self.cuda_sync_point.
                 self.d2h_event.synchronize()
+                if self._moe_monitor_pending is not None:
+                    pending = self._moe_monitor_pending
+                    self._moe_monitor_pending = None
+                    if self._moe_monitor_hook is not None:
+                        self._moe_monitor_hook.complete_forward(pending)
 
         return tokens_per_expert
 

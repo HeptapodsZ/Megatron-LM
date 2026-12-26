@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import threading
 from collections.abc import Callable
 from typing import Any, Optional, TypeVar, Union
 
@@ -529,6 +530,9 @@ def _fork_rng():
 
 # Global flag that's toggled whenever inside a checkpointing context
 IS_CHECKPOINTING = False
+_CHECKPOINT_PHASE_STATE = threading.local()
+_CHECKPOINT_PHASE_OBSERVER_LOCK = threading.Lock()
+_CHECKPOINT_PHASE_OBSERVER_COUNT = 0
 
 
 def _set_checkpointing():
@@ -546,6 +550,103 @@ def _unset_checkpointing():
 def is_checkpointing():
     """Check if currently in a checkpoint context."""
     return IS_CHECKPOINTING
+
+
+def _get_checkpoint_depth(attr_name: str) -> int:
+    return int(getattr(_CHECKPOINT_PHASE_STATE, attr_name, 0))
+
+
+def _push_checkpoint_forward() -> None:
+    _CHECKPOINT_PHASE_STATE.forward_depth = _get_checkpoint_depth("forward_depth") + 1
+
+
+def _pop_checkpoint_forward() -> None:
+    _CHECKPOINT_PHASE_STATE.forward_depth = max(0, _get_checkpoint_depth("forward_depth") - 1)
+
+
+def _push_checkpoint_recompute() -> None:
+    _CHECKPOINT_PHASE_STATE.recompute_depth = _get_checkpoint_depth("recompute_depth") + 1
+
+
+def _pop_checkpoint_recompute() -> None:
+    _CHECKPOINT_PHASE_STATE.recompute_depth = max(0, _get_checkpoint_depth("recompute_depth") - 1)
+
+
+def is_checkpoint_forward() -> bool:
+    """Return True while executing an activation-checkpointed original forward pass."""
+    return _get_checkpoint_depth("forward_depth") > 0 and _get_checkpoint_depth("recompute_depth") == 0
+
+
+def is_checkpoint_recomputing() -> bool:
+    """Return True while re-executing a checkpointed function during backward recomputation."""
+    return _get_checkpoint_depth("recompute_depth") > 0
+
+
+@contextlib.contextmanager
+def checkpoint_forward_context():
+    """Context manager marking execution of an original checkpointed forward pass."""
+    _push_checkpoint_forward()
+    try:
+        yield
+    finally:
+        _pop_checkpoint_forward()
+
+
+@contextlib.contextmanager
+def checkpoint_recompute_context():
+    """Context manager marking execution of a backward activation recomputation pass."""
+    _push_checkpoint_recompute()
+    try:
+        yield
+    finally:
+        _pop_checkpoint_recompute()
+
+
+def register_checkpoint_phase_observer() -> None:
+    """Increment active observer count requesting external checkpoint phase wrapping."""
+    global _CHECKPOINT_PHASE_OBSERVER_COUNT
+    with _CHECKPOINT_PHASE_OBSERVER_LOCK:
+        _CHECKPOINT_PHASE_OBSERVER_COUNT += 1
+
+
+def unregister_checkpoint_phase_observer() -> None:
+    """Decrement active observer count requesting external checkpoint phase wrapping."""
+    global _CHECKPOINT_PHASE_OBSERVER_COUNT
+    with _CHECKPOINT_PHASE_OBSERVER_LOCK:
+        _CHECKPOINT_PHASE_OBSERVER_COUNT = max(0, _CHECKPOINT_PHASE_OBSERVER_COUNT - 1)
+
+
+def has_checkpoint_phase_observers() -> bool:
+    """Return True if at least one observer (e.g., MoE monitor) is tracking checkpoint phases."""
+    return _CHECKPOINT_PHASE_OBSERVER_COUNT > 0
+
+
+def wrap_checkpoint_callable(
+    func: Callable[..., Any],
+    *,
+    allow_forward_phase: bool = True,
+) -> Callable[..., Any]:
+    """Wrap a checkpoint callable to distinguish original forward from backward recompute.
+
+    The first invocation executes inside :func:`checkpoint_forward_context` when
+    ``allow_forward_phase`` is ``True`` (i.e., outer autograd was enabled or an
+    enclosing checkpointed forward is active); any subsequent re-invocation of
+    the same checkpointed callable executes inside :func:`checkpoint_recompute_context`.
+    """
+    invoked = False
+
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        nonlocal invoked
+        if not invoked:
+            invoked = True
+            if allow_forward_phase:
+                with checkpoint_forward_context():
+                    return func(*args, **kwargs)
+            return func(*args, **kwargs)
+        with checkpoint_recompute_context():
+            return func(*args, **kwargs)
+
+    return _wrapped
 
 
 _R = TypeVar('_R')
@@ -570,29 +671,29 @@ class CheckpointFunction(torch.autograd.Function):
     ) -> _R:
         """Forward pass."""
         _set_checkpointing()
+        try:
+            ctx.run_function = run_function
+            ctx.distribute_saved_activations = distribute_saved_activations
 
-        ctx.run_function = run_function
-        ctx.distribute_saved_activations = distribute_saved_activations
+            # Copy the rng states.
+            ctx.rng_states = _get_all_rng_states()
 
-        # Copy the rng states.
-        ctx.rng_states = _get_all_rng_states()
+            with torch.no_grad():
+                outputs = run_function(*args)
 
-        with torch.no_grad():
-            outputs = run_function(*args)
+            # Divide hidden states across model parallel group and only keep
+            # the chunk corresponding to the current rank.
+            if distribute_saved_activations:
+                ctx.input_0_shape = args[0].data.shape
+                safely_set_viewless_tensor_data(
+                    args[0], split_tensor_into_1d_equal_chunks(args[0].data, new_buffer=True)
+                )
 
-        # Divide hidden states across model parallel group and only keep
-        # the chunk corresponding to the current rank.
-        if distribute_saved_activations:
-            ctx.input_0_shape = args[0].data.shape
-            safely_set_viewless_tensor_data(
-                args[0], split_tensor_into_1d_equal_chunks(args[0].data, new_buffer=True)
-            )
-
-        # Store everything.
-        ctx.save_for_backward(*args)
-
-        _unset_checkpointing()
-        return outputs
+            # Store everything.
+            ctx.save_for_backward(*args)
+            return outputs
+        finally:
+            _unset_checkpointing()
 
     # pylint: disable=missing-function-docstring
     @staticmethod
@@ -604,34 +705,36 @@ class CheckpointFunction(torch.autograd.Function):
                 "please use .backward() if possible"
             )
         _set_checkpointing()
+        _push_checkpoint_recompute()
+        try:
+            inputs = ctx.saved_tensors
+            if ctx.distribute_saved_activations:
+                safely_set_viewless_tensor_data(
+                    inputs[0], gather_split_1d_tensor(inputs[0].data).view(ctx.input_0_shape)
+                )
 
-        inputs = ctx.saved_tensors
-        if ctx.distribute_saved_activations:
-            safely_set_viewless_tensor_data(
-                inputs[0], gather_split_1d_tensor(inputs[0].data).view(ctx.input_0_shape)
+            with _fork_rng():
+                # Set the states to what it used to be before the forward pass.
+                _set_all_rng_states(*ctx.rng_states)
+
+                # Compute the forward pass.
+                detached_inputs = detach_variable(inputs)
+                with torch.enable_grad():
+                    outputs = ctx.run_function(*detached_inputs)
+
+            if isinstance(outputs, torch.Tensor):
+                outputs = (outputs,)
+
+            # filter out non tensor outputs for backward pass
+            outputs, args = zip(
+                *filter(lambda x: torch.is_tensor(x[0]) and x[0].requires_grad, zip(outputs, args))
             )
-
-        with _fork_rng():
-            # Set the states to what it used to be before the forward pass.
-            _set_all_rng_states(*ctx.rng_states)
-
-            # Compute the forward pass.
-            detached_inputs = detach_variable(inputs)
-            with torch.enable_grad():
-                outputs = ctx.run_function(*detached_inputs)
-
-        if isinstance(outputs, torch.Tensor):
-            outputs = (outputs,)
-
-        # filter out non tensor outputs for backward pass
-        outputs, args = zip(
-            *filter(lambda x: torch.is_tensor(x[0]) and x[0].requires_grad, zip(outputs, args))
-        )
-        torch.autograd.backward(outputs, args)
-        grads = tuple(inp.grad if isinstance(inp, torch.Tensor) else inp for inp in detached_inputs)
-
-        _unset_checkpointing()
-        return (None, None) + grads
+            torch.autograd.backward(outputs, args)
+            grads = tuple(inp.grad if isinstance(inp, torch.Tensor) else inp for inp in detached_inputs)
+            return (None, None) + grads
+        finally:
+            _pop_checkpoint_recompute()
+            _unset_checkpointing()
 
 
 def checkpoint(
@@ -646,6 +749,9 @@ def checkpoint(
     # run inside a captured graph.
     if is_graph_warmup() or is_graph_capturing():
         return function(*args)
+    if not is_checkpoint_recomputing() and (torch.is_grad_enabled() or is_checkpoint_forward()):
+        with checkpoint_forward_context():
+            return CheckpointFunction.apply(function, distribute_saved_activations, *args)
     return CheckpointFunction.apply(function, distribute_saved_activations, *args)
 
 
@@ -733,7 +839,13 @@ class CheckpointWithoutOutput(object):
 
         self.rng_states = _get_all_rng_states()
 
-        outputs = CheckpointWithoutOutputFunction.apply(run_function, self, *args)
+        if not is_checkpoint_recomputing() and (
+            torch.is_grad_enabled() or is_checkpoint_forward()
+        ):
+            with checkpoint_forward_context():
+                outputs = CheckpointWithoutOutputFunction.apply(run_function, self, *args)
+        else:
+            outputs = CheckpointWithoutOutputFunction.apply(run_function, self, *args)
         self.outputs = outputs
         if isinstance(self.outputs, torch.Tensor):
             self.outputs = (self.outputs,)
@@ -778,7 +890,7 @@ class CheckpointWithoutOutput(object):
                 return t
 
             inputs = tuple(detach(t) for t in inputs)
-            with torch.enable_grad(), fp8_ctx, recompute_ctx:
+            with torch.enable_grad(), fp8_ctx, recompute_ctx, checkpoint_recompute_context():
                 outputs = self.run_function(*inputs)
 
         self.run_function = None

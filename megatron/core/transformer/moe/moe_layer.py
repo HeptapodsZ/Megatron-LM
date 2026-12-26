@@ -198,6 +198,7 @@ class BaseMoELayer(MegatronModule, ABC):
         self.shared_experts = None
         self.token_dispatcher: Optional[MoETokenDispatcher] = None
         self.layer_number = layer_number
+        self._moe_monitor_hook = None
 
     @abstractmethod
     def forward(self, hidden_states):
@@ -638,49 +639,67 @@ class MoELayer(BaseMoELayer):
         if padding_mask is not None:
             padding_mask = padding_mask.transpose(0, 1).bool()
 
+        monitor_hook = self._moe_monitor_hook
+        monitor_capture_consumed = False
+
         # MoE forward: route -> dispatch -> compute -> combine
         def custom_forward(hidden_states, intermediate_tensors=None, padding_mask=None):
+            nonlocal monitor_capture_consumed
+            capture_active = False
+            if monitor_hook is not None and not monitor_capture_consumed:
+                if monitor_hook.should_capture(self):
+                    monitor_capture_consumed = True
+                    capture_active = True
+
             try:
-                if "route" in self.fwd_execution_map:
-                    shared_expert_output = self.shared_experts_compute(hidden_states)
-                    probs, routing_map = self.route(hidden_states, padding_mask)
-                    hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
+                try:
+                    if "route" in self.fwd_execution_map:
+                        shared_expert_output = self.shared_experts_compute(hidden_states)
+                        probs, routing_map = self.route(hidden_states, padding_mask)
+                        if capture_active:
+                            monitor_hook.begin_forward(
+                                routing_map=routing_map, padding_mask=padding_mask
+                            )
+                        hidden_states, probs = self.preprocess(hidden_states, probs, routing_map)
+
+                        if intermediate_tensors is not None:
+                            return hidden_states, probs, shared_expert_output
+
+                except MoECudaGraphPartialCaptureSignal as e:
+                    # This signal is raised from the maybe_skip_or_early_return_by_cudagraph decorator.
+                    # It means we should early-return from the MoE layer forward pass.
+                    # This happens when we are partially capturing the CUDA graph of the MoE layer,
+                    # like cuda_graph_modules=["moe_router", "moe_preprocess"].
+                    # We need to return the intermediate tensors as CUDA graph outputs.
+                    return e.get_early_return_outputs(hidden_states, shared_expert_output)
+
+                if "expert_compute" in self.fwd_execution_map:
+                    if intermediate_tensors is not None:
+                        hidden_states, probs = intermediate_tensors
+
+                    dispatched_input, probs = self.dispatch(hidden_states, probs)
+                    output, mlp_bias = self.routed_experts_compute(dispatched_input, probs)
+                    assert (
+                        mlp_bias is None
+                    ), f"mlp_bias is not supported for {type(self.token_dispatcher)}"
+                    output = self.combine(output)
 
                     if intermediate_tensors is not None:
-                        return hidden_states, probs, shared_expert_output
+                        return output, mlp_bias
 
-            except MoECudaGraphPartialCaptureSignal as e:
-                # This signal is raised from the maybe_skip_or_early_return_by_cudagraph decorator.
-                # It means we should early-return from the MoE layer forward pass.
-                # This happens when we are partially capturing the CUDA graph of the MoE layer,
-                # like cuda_graph_modules=["moe_router", "moe_preprocess"].
-                # We need to return the intermediate tensors as CUDA graph outputs.
-                return e.get_early_return_outputs(hidden_states, shared_expert_output)
+                if "postprocess" in self.fwd_execution_map:
+                    if intermediate_tensors is not None:
+                        output, shared_expert_output = intermediate_tensors
 
-            if "expert_compute" in self.fwd_execution_map:
-                if intermediate_tensors is not None:
-                    hidden_states, probs = intermediate_tensors
+                    output = self.postprocess(output, shared_expert_output)
 
-                dispatched_input, probs = self.dispatch(hidden_states, probs)
-                output, mlp_bias = self.routed_experts_compute(dispatched_input, probs)
-                assert (
-                    mlp_bias is None
-                ), f"mlp_bias is not supported for {type(self.token_dispatcher)}"
-                output = self.combine(output)
+                    if intermediate_tensors is not None:
+                        return output
 
-                if intermediate_tensors is not None:
-                    return output, mlp_bias
-
-            if "postprocess" in self.fwd_execution_map:
-                if intermediate_tensors is not None:
-                    output, shared_expert_output = intermediate_tensors
-
-                output = self.postprocess(output, shared_expert_output)
-
-                if intermediate_tensors is not None:
-                    return output
-
-            return output, mlp_bias
+                return output, mlp_bias
+            finally:
+                if capture_active:
+                    monitor_hook.end_forward(self.token_dispatcher)
 
         if self.moe_layer_recompute and self.training:
             if self.config.fp8 or self.config.fp4:

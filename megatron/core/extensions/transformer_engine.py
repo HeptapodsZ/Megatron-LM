@@ -44,6 +44,10 @@ from megatron.core.tensor_parallel.random import (
     get_cuda_rng_tracker,
     get_data_parallel_rng_tracker_name,
     get_expert_parallel_rng_tracker_name,
+    has_checkpoint_phase_observers,
+    is_checkpoint_forward,
+    is_checkpoint_recomputing,
+    wrap_checkpoint_callable,
 )
 from megatron.core.tensor_parallel.utils import divide
 from megatron.core.transformer.enums import AttnMaskType
@@ -3081,6 +3085,15 @@ def te_checkpoint(
         )
 
     from transformer_engine.pytorch.distributed import checkpoint
+
+    if has_checkpoint_phase_observers():
+        forward_func = wrap_checkpoint_callable(
+            forward_func,
+            allow_forward_phase=(
+                not is_checkpoint_recomputing()
+                and (torch.is_grad_enabled() or is_checkpoint_forward())
+            ),
+        )
 
     if is_te_min_version("1.5.0"):
         return checkpoint(
